@@ -30,6 +30,21 @@ use tokio::{
 const CHART_CHARS: usize = 3;
 /// How often we sample throughput for the chart.
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+/// Safety cap on retained samples so a pathologically wide window can't grow
+/// memory without bound (~9h at SAMPLE_INTERVAL).
+const MAX_SAMPLES: usize = 128_000;
+
+/// Elapsed time (seconds) at which the chart's visible window begins: the start
+/// of the oldest of the last `CHART_CHARS` characters, or the first character
+/// (or 0) if fewer than that have been sent.
+fn window_start(char_starts: &[f64]) -> f64 {
+    let n = char_starts.len();
+    if n == 0 {
+        0.0
+    } else {
+        char_starts[n - n.min(CHART_CHARS)]
+    }
+}
 
 /// Generate highly fluctuating download traffic that spells out a message in
 /// morse code on a throughput graph: full speed = beep, idle = silence.
@@ -264,7 +279,14 @@ async fn sampler(counter: Arc<AtomicU64>, app: Shared, start: Instant) {
         let mut a = app.lock().unwrap();
         a.gbit = gbit;
         a.samples.push_back((elapsed, gbit));
-        while a.samples.len() > 4000 {
+
+        // Keep only what the chart can show (the current window), plus a hard
+        // safety cap — so the visible axis is never partly empty.
+        let cutoff = window_start(&a.char_starts);
+        while a.samples.len() > 2 && a.samples.front().is_some_and(|&(t, _)| t < cutoff) {
+            a.samples.pop_front();
+        }
+        while a.samples.len() > MAX_SAMPLES {
             a.samples.pop_front();
         }
     }
@@ -443,11 +465,7 @@ fn ui(frame: &mut Frame, app: &App, start: Instant, total: Duration) {
     // Window spans the last CHART_CHARS characters, from the start of the
     // oldest one in view up to now — so it widens with `--unit`.
     let now = app.samples.back().map(|&(t, _)| t).unwrap_or(0.0);
-    let x_min = if app.char_starts.len() >= CHART_CHARS {
-        app.char_starts[app.char_starts.len() - CHART_CHARS]
-    } else {
-        0.0
-    };
+    let x_min = window_start(&app.char_starts);
     let x_max = now.max(x_min + 1.0);
 
     let points: Vec<(f64, f64)> = app
